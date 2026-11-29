@@ -6,6 +6,10 @@ from rich.table import Table
 from .config import FlagGuardConfig
 from .service import FlagGuardService
 from .exceptions import FlagGuardError
+from .safety import (
+    requires_strong_confirmation,
+    validate_strong_confirmation,
+)
 
 app = typer.Typer(
     name="flagguard",
@@ -114,9 +118,18 @@ def change_flag(environment: str, feature: str, enabled: bool):
                 "[bold red]WARNING: You are changing a Production flag.[/bold red]"
             )
 
-        if not typer.confirm("Apply this change?"):
-            console.print("[yellow]Cancelled.[/yellow]")
-            raise typer.Exit()
+        if requires_strong_confirmation(environment):
+            confirmation = typer.prompt(
+                "Production is protected. Type 'Production' to confirm"
+            )
+
+            if not validate_strong_confirmation(environment, confirmation):
+                console.print("[yellow]Incorrect confirmation. Change cancelled.[/yellow]")
+                raise typer.Exit()
+        else:
+            if not typer.confirm("Apply this change?"):
+                console.print("[yellow]Cancelled.[/yellow]")
+                raise typer.Exit()
 
         result = service.set_flag_state(environment, feature, enabled)
 
