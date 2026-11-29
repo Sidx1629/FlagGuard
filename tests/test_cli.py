@@ -1,8 +1,6 @@
 
-import json
 from unittest.mock import Mock
 
-import pytest
 from typer.testing import CliRunner
 
 import flagguard.cli as cli

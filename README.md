@@ -219,6 +219,8 @@ flagguard rollback EVENT_ID
 
 ## 9. Local Demo Using Flagsmith
 
+See [examples/README.md](examples/README.md) for a complete, annotated end-to-end command walkthrough.
+
 1. **Start local Flagsmith**:
    ```bash
    docker compose up -d
