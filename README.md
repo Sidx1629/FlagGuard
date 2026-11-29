@@ -267,3 +267,7 @@ See [examples/README.md](examples/README.md) for a complete, annotated end-to-en
    ```
 
 ---
+
+## 10. License
+
+FlagGuard is released under the MIT License. See [LICENSE](LICENSE) for details.
