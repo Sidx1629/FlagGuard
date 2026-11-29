@@ -148,7 +148,7 @@ def test_enable_confirmed(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     service.set_flag_state.assert_called_once_with(
-        "Development", "dark_mode", True
+        "Development", "dark_mode", True, expected_current_state=False
     )
     assert "audit record saved" in result.stdout.lower()
 
@@ -193,7 +193,7 @@ def test_disable_confirmed(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     service.set_flag_state.assert_called_once_with(
-        "Development", "dark_mode", False
+        "Development", "dark_mode", False, expected_current_state=True
     )
 
 
@@ -308,7 +308,7 @@ def test_rollback_success(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     service.set_flag_state.assert_called_once_with(
-        "Development", "dark_mode", False
+        "Development", "dark_mode", False, expected_current_state=True
     )
 
     events = logger.read_events()
@@ -451,7 +451,7 @@ def test_production_rollback_confirmed(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     service.set_flag_state.assert_called_once_with(
-        "Production", "dark_mode", False
+        "Production", "dark_mode", False, expected_current_state=True
     )
 
 
@@ -474,3 +474,167 @@ def test_rollback_service_error(monkeypatch, tmp_path):
 
     assert result.exit_code == 1
     assert "rollback error" in result.stdout.lower()
+
+
+def test_change_flag_no_audit_when_changed_false(monkeypatch, tmp_path):
+    service = mock_service(monkeypatch)
+    logger = mock_audit_logger(monkeypatch, tmp_path)
+
+    service.get_flag.return_value = {
+        "environment": "Development",
+        "feature": "dark_mode",
+        "enabled": False,
+    }
+    service.set_flag_state.return_value = {
+        "enabled": True,
+        "changed": False,
+        "verified": True,
+    }
+
+    result = runner.invoke(
+        cli.app, ["enable", "Development", "dark_mode"], input="y\n"
+    )
+
+    assert result.exit_code == 0
+    assert "no change applied" in result.stdout.lower()
+    assert logger.read_events() == []
+
+
+def test_rollback_no_audit_when_changed_false(monkeypatch, tmp_path):
+    service = mock_service(monkeypatch)
+    logger = mock_audit_logger(monkeypatch, tmp_path)
+    event = make_event(logger, previous=False, new=True)
+
+    service.get_flag.return_value = {
+        "environment": "Development",
+        "feature": "dark_mode",
+        "enabled": True,
+    }
+    service.set_flag_state.return_value = {
+        "enabled": False,
+        "changed": False,
+        "verified": True,
+    }
+
+    result = runner.invoke(cli.app, ["rollback", event["id"]], input="y\n")
+
+    assert result.exit_code == 0
+    assert "no change applied" in result.stdout.lower()
+    assert len(logger.read_events()) == 1
+
+
+def test_production_lowercase_arg_uses_canonical_name_and_audit(
+    monkeypatch, tmp_path
+):
+    service = mock_service(monkeypatch)
+    logger = mock_audit_logger(monkeypatch, tmp_path)
+
+    service.get_flag.return_value = {
+        "environment": "Production",
+        "feature": "dark_mode",
+        "enabled": False,
+    }
+    service.set_flag_state.return_value = {
+        "enabled": True,
+        "changed": True,
+        "verified": True,
+    }
+
+    result = runner.invoke(
+        cli.app, ["enable", "production", "DARK_MODE"], input="Production\n"
+    )
+
+    assert result.exit_code == 0
+    service.set_flag_state.assert_called_once_with(
+        "Production", "dark_mode", True, expected_current_state=False
+    )
+    events = logger.read_events()
+    assert len(events) == 1
+    assert events[0]["environment"] == "Production"
+    assert events[0]["feature"] == "dark_mode"
+
+
+def test_production_enable_rejects_wrong_confirmation(monkeypatch, tmp_path):
+    service = mock_service(monkeypatch)
+    mock_audit_logger(monkeypatch, tmp_path)
+
+    service.get_flag.return_value = {
+        "environment": "Production",
+        "feature": "dark_mode",
+        "enabled": False,
+    }
+
+    result = runner.invoke(
+        cli.app, ["enable", "production", "dark_mode"], input="production\n"
+    )
+
+    assert result.exit_code == 0
+    assert "incorrect confirmation" in result.stdout.lower()
+    service.set_flag_state.assert_not_called()
+
+
+def test_production_rollback_shows_warning_and_uses_canonical_name(
+    monkeypatch, tmp_path
+):
+    service = mock_service(monkeypatch)
+    logger = mock_audit_logger(monkeypatch, tmp_path)
+    event = make_event(logger, environment="production", previous=False, new=True)
+
+    service.get_flag.return_value = {
+        "environment": "Production",
+        "feature": "dark_mode",
+        "enabled": True,
+    }
+    service.set_flag_state.return_value = {
+        "enabled": False,
+        "changed": True,
+        "verified": True,
+    }
+
+    result = runner.invoke(
+        cli.app, ["rollback", event["id"]], input="Production\n"
+    )
+
+    assert result.exit_code == 0
+    assert "warning: you are rolling back a production flag" in result.stdout.lower()
+    events = logger.read_events()
+    assert events[-1]["environment"] == "Production"
+
+
+def test_rollback_audit_write_failure_warns_without_false_failure(
+    monkeypatch, tmp_path
+):
+    service = mock_service(monkeypatch)
+    logger = mock_audit_logger(monkeypatch, tmp_path)
+    event = make_event(logger, previous=False, new=True)
+
+    service.get_flag.return_value = {
+        "environment": "Development",
+        "feature": "dark_mode",
+        "enabled": True,
+    }
+    service.set_flag_state.return_value = {
+        "enabled": False,
+        "changed": True,
+        "verified": True,
+    }
+    monkeypatch.setattr(logger, "log_change", Mock(side_effect=OSError("disk full")))
+
+    result = runner.invoke(cli.app, ["rollback", event["id"]], input="y\n")
+
+    assert result.exit_code == 0
+    assert "rollback was verified" in result.stdout.lower()
+    assert "audit record could not be saved" in result.stdout.lower()
+    assert "rollback error" not in result.stdout.lower()
+
+
+def test_cli_escapes_rich_markup_in_untrusted_names(monkeypatch):
+    service = mock_service(monkeypatch)
+    service.list_flags.return_value = [
+        {"id": 1, "name": "[bold red]evil_flag[/bold red]"}
+    ]
+
+    result = runner.invoke(cli.app, ["flags"])
+
+    assert result.exit_code == 0
+    assert "[bold red]evil_flag[/bold red]" in result.stdout

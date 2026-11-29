@@ -1,11 +1,12 @@
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from .config import FlagGuardConfig
 from .service import FlagGuardService
-from .exceptions import FlagGuardError
+from .exceptions import APIError, FlagGuardError
 from .safety import (
     requires_strong_confirmation,
     validate_strong_confirmation,
@@ -43,7 +44,7 @@ def doctor():
             raise typer.Exit(1)
 
     except (ValueError, FlagGuardError) as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -57,12 +58,16 @@ def environments():
         table.add_column("Environment")
 
         for env in service.list_environments():
-            table.add_row(str(env["id"]), env["name"])
+            if not isinstance(env, dict) or "id" not in env or not isinstance(
+                env.get("name"), str
+            ):
+                raise APIError("Unexpected environment response format")
+            table.add_row(escape(str(env["id"])), escape(env["name"]))
 
         console.print(table)
 
     except (ValueError, FlagGuardError) as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -76,12 +81,16 @@ def flags():
         table.add_column("Feature")
 
         for flag in service.list_flags():
-            table.add_row(str(flag["id"]), flag["name"])
+            if not isinstance(flag, dict) or "id" not in flag or not isinstance(
+                flag.get("name"), str
+            ):
+                raise APIError("Unexpected feature response format")
+            table.add_row(escape(str(flag["id"])), escape(flag["name"]))
 
         console.print(table)
 
     except (ValueError, FlagGuardError) as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -91,12 +100,12 @@ def get(environment: str, feature: str):
     try:
         result = get_service().get_flag(environment, feature)
 
-        console.print(f"Environment: {result['environment']}")
-        console.print(f"Feature: {result['feature']}")
+        console.print(f"Environment: {escape(str(result['environment']))}")
+        console.print(f"Feature: {escape(str(result['feature']))}")
         console.print(f"Enabled: {result['enabled']}")
 
     except (ValueError, FlagGuardError) as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -109,22 +118,23 @@ def change_flag(environment: str, feature: str, enabled: bool):
             console.print("[yellow]Flag already has the requested state.[/yellow]")
             return
 
-        console.print(f"\nEnvironment: {environment}")
-        console.print(f"Feature: {feature}")
+        canonical_env = current["environment"]
+        canonical_feature = current["feature"]
+
+        console.print(f"\nEnvironment: {escape(canonical_env)}")
+        console.print(f"Feature: {escape(canonical_feature)}")
         console.print(f"Current state: {current['enabled']}")
         console.print(f"Requested state: {enabled}")
 
-        if environment.casefold() == "production":
+        if requires_strong_confirmation(canonical_env):
             console.print(
                 "[bold red]WARNING: You are changing a Production flag.[/bold red]"
             )
-
-        if requires_strong_confirmation(environment):
             confirmation = typer.prompt(
-                "Production is protected. Type 'Production' to confirm"
+                f"Production is protected. Type '{canonical_env}' to confirm"
             )
 
-            if not validate_strong_confirmation(environment, confirmation):
+            if not validate_strong_confirmation(canonical_env, confirmation):
                 console.print("[yellow]Incorrect confirmation. Change cancelled.[/yellow]")
                 raise typer.Exit()
         else:
@@ -132,13 +142,24 @@ def change_flag(environment: str, feature: str, enabled: bool):
                 console.print("[yellow]Cancelled.[/yellow]")
                 raise typer.Exit()
 
-        result = service.set_flag_state(environment, feature, enabled)
+        result = service.set_flag_state(
+            canonical_env,
+            canonical_feature,
+            enabled,
+            expected_current_state=current["enabled"],
+        )
+
+        if not result["changed"]:
+            console.print(
+                "[yellow]No change applied; flag already has the requested state.[/yellow]"
+            )
+            return
 
         if result["verified"]:
             try:
                 event = AuditLogger().log_change(
-                    environment=environment,
-                    feature=feature,
+                    environment=canonical_env,
+                    feature=canonical_feature,
                     previous_state=current["enabled"],
                     new_state=result["enabled"],
                     verified=result["verified"],
@@ -152,7 +173,7 @@ def change_flag(environment: str, feature: str, enabled: bool):
                 )
 
     except (ValueError, FlagGuardError) as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -204,19 +225,19 @@ def audit(
             )
 
             table.add_row(
-                event["id"][:8],
-                event["timestamp"],
-                event["environment"],
-                event["feature"],
+                escape(event["id"][:8]),
+                escape(event["timestamp"]),
+                escape(event["environment"]),
+                escape(event["feature"]),
                 change,
-                event["actor"],
-                event.get("action", "change"),
+                escape(event["actor"]),
+                escape(event.get("action", "change")),
             )
 
         console.print(table)
 
     except (ValueError, OSError) as exc:
-        console.print(f"[red]Audit error: {exc}[/red]")
+        console.print(f"[red]Audit error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 
@@ -274,17 +295,23 @@ def rollback(event_id: str):
             )
             raise typer.Exit(1)
 
-        console.print(f"Environment: {environment}")
-        console.print(f"Feature: {feature}")
+        canonical_env = current["environment"]
+        canonical_feature = current["feature"]
+
+        console.print(f"Environment: {escape(canonical_env)}")
+        console.print(f"Feature: {escape(canonical_feature)}")
         console.print(f"Current state: {current['enabled']}")
         console.print(f"Restoring state: {previous_state}")
 
-        if requires_strong_confirmation(environment):
+        if requires_strong_confirmation(canonical_env):
+            console.print(
+                "[bold red]WARNING: You are rolling back a Production flag.[/bold red]"
+            )
             confirmation = typer.prompt(
-                "Production is protected. Type 'Production' to confirm"
+                f"Production is protected. Type '{canonical_env}' to confirm"
             )
 
-            if not validate_strong_confirmation(environment, confirmation):
+            if not validate_strong_confirmation(canonical_env, confirmation):
                 console.print("[yellow]Incorrect confirmation. Rollback cancelled.[/yellow]")
                 raise typer.Exit()
         elif not typer.confirm("Apply rollback?"):
@@ -292,30 +319,42 @@ def rollback(event_id: str):
             raise typer.Exit()
 
         result = service.set_flag_state(
-            environment,
-            feature,
+            canonical_env,
+            canonical_feature,
             previous_state,
+            expected_current_state=recorded_new_state,
         )
 
         if not result["verified"]:
             console.print("[red]Rollback could not be verified.[/red]")
             raise typer.Exit(1)
 
-        rollback_event = logger.log_change(
-            environment=environment,
-            feature=feature,
-            previous_state=recorded_new_state,
-            new_state=previous_state,
-            verified=True,
-            action="rollback",
-            rollback_of=event_id,
-        )
+        if not result["changed"]:
+            console.print(
+                "[yellow]No change applied; flag already has the target state.[/yellow]"
+            )
+            return
 
-        console.print("[green]✓ Rollback verified and recorded.[/green]")
-        console.print(f"Rollback audit ID: {rollback_event['id']}")
+        try:
+            rollback_event = logger.log_change(
+                environment=canonical_env,
+                feature=canonical_feature,
+                previous_state=recorded_new_state,
+                new_state=previous_state,
+                verified=True,
+                action="rollback",
+                rollback_of=event_id,
+            )
+            console.print("[green]✓ Rollback verified and recorded.[/green]")
+            console.print(f"Rollback audit ID: {rollback_event['id']}")
+        except OSError:
+            console.print(
+                "[bold yellow]Warning: Rollback was verified, "
+                "but the audit record could not be saved.[/bold yellow]"
+            )
 
     except (ValueError, OSError, FlagGuardError) as exc:
-        console.print(f"[red]Rollback error: {exc}[/red]")
+        console.print(f"[red]Rollback error: {escape(str(exc))}[/red]")
         raise typer.Exit(1)
 
 

@@ -307,3 +307,184 @@ def test_update_environment_feature_state_sends_false(client, mocker):
         endpoint="/api/v1/environments/dev-key/featurestates/12/",
         json={"enabled": False},
     )
+
+
+# -------------------------
+# Hardening & Pagination
+# -------------------------
+
+
+def test_generic_api_error_does_not_expose_response_body(client):
+    response = mock_response(status_code=400)
+    response.text = "sensitive-internal-traceback-or-token"
+    response.raise_for_status.side_effect = requests.HTTPError("400 Bad Request")
+    client.session.request = unittest.mock.Mock(return_value=response)
+
+    with pytest.raises(flagguard.exceptions.APIError) as exc_info:
+        client._request("GET", "/api/v1/organisations/")
+
+    assert "400" in str(exc_info.value)
+    assert "sensitive-internal-traceback-or-token" not in str(exc_info.value)
+
+
+def test_unexpected_requests_exception_raises_connection_error(client):
+    client.session.request = unittest.mock.Mock(
+        side_effect=requests.exceptions.SSLError("secret-url-detail")
+    )
+
+    with pytest.raises(flagguard.exceptions.FlagGuardConnectionError) as exc_info:
+        client._request("GET", "/api/v1/organisations/")
+
+    assert "secret-url-detail" not in str(exc_info.value)
+
+
+def test_invalid_json_raises_api_error(client):
+    response = mock_response(status_code=200)
+    response.json.side_effect = requests.exceptions.JSONDecodeError("msg", "doc", 0)
+    client.session.request = unittest.mock.Mock(return_value=response)
+
+    with pytest.raises(flagguard.exceptions.APIError, match="invalid JSON"):
+        client._request("GET", "/api/v1/organisations/")
+
+
+def test_non_dict_collection_items_rejected(client):
+    client.session.request = unittest.mock.Mock(
+        return_value=mock_response(json_data={"results": ["not-a-dict"], "next": None})
+    )
+
+    with pytest.raises(flagguard.exceptions.APIError, match="Unexpected API response"):
+        client.get_features(project_id=1)
+
+
+def test_malformed_update_response_rejected(client):
+    client.session.request = unittest.mock.Mock(
+        return_value=mock_response(status_code=204)
+    )
+
+    with pytest.raises(flagguard.exceptions.APIError, match="Unexpected API response"):
+        client.update_environment_feature_state("dev-key", 12, True)
+
+
+def test_pagination_single_page(client):
+    client.session.request = unittest.mock.Mock(
+        return_value=mock_response(
+            json_data={"count": 1, "next": None, "results": [{"id": 1, "name": "f1"}]}
+        )
+    )
+
+    result = client.get_features(1)
+
+    assert result == [{"id": 1, "name": "f1"}]
+    assert client.session.request.call_count == 1
+
+
+def test_pagination_multiple_pages_absolute_same_origin(client):
+    page1 = mock_response(
+        json_data={
+            "count": 2,
+            "next": "http://localhost:8000/api/v1/projects/1/features/?page=2",
+            "results": [{"id": 1, "name": "f1"}],
+        }
+    )
+    page2 = mock_response(
+        json_data={
+            "count": 2,
+            "next": None,
+            "results": [{"id": 2, "name": "f2"}],
+        }
+    )
+    client.session.request = unittest.mock.Mock(side_effect=[page1, page2])
+
+    result = client.get_features(1)
+
+    assert result == [{"id": 1, "name": "f1"}, {"id": 2, "name": "f2"}]
+    assert client.session.request.call_count == 2
+
+
+def test_pagination_relative_next_link(client):
+    page1 = mock_response(
+        json_data={
+            "count": 2,
+            "next": "/api/v1/projects/1/features/?page=2",
+            "results": [{"id": 1, "name": "f1"}],
+        }
+    )
+    page2 = mock_response(
+        json_data={
+            "count": 2,
+            "next": None,
+            "results": [{"id": 2, "name": "f2"}],
+        }
+    )
+    client.session.request = unittest.mock.Mock(side_effect=[page1, page2])
+
+    result = client.get_features(1)
+
+    assert len(result) == 2
+    assert (
+        client.session.request.call_args_list[1].kwargs["url"]
+        == "http://localhost:8000/api/v1/projects/1/features/?page=2"
+    )
+
+
+def test_pagination_empty_final_page(client):
+    page1 = mock_response(
+        json_data={
+            "count": 1,
+            "next": "/api/v1/projects/1/features/?page=2",
+            "results": [{"id": 1, "name": "f1"}],
+        }
+    )
+    page2 = mock_response(
+        json_data={"count": 1, "next": None, "results": []}
+    )
+    client.session.request = unittest.mock.Mock(side_effect=[page1, page2])
+
+    result = client.get_features(1)
+
+    assert result == [{"id": 1, "name": "f1"}]
+
+
+def test_pagination_rejects_cross_origin_without_sending_credentials(client):
+    page1 = mock_response(
+        json_data={
+            "count": 2,
+            "next": "https://evil.example.com/steal-key",
+            "results": [{"id": 1, "name": "f1"}],
+        }
+    )
+    client.session.request = unittest.mock.Mock(return_value=page1)
+
+    with pytest.raises(flagguard.exceptions.APIError, match="cross-origin"):
+        client.get_features(1)
+
+    assert client.session.request.call_count == 1
+
+
+def test_pagination_rejects_repeated_url_loop(client):
+    loop_url = "http://localhost:8000/api/v1/projects/1/features/?page=2"
+    page1 = mock_response(
+        json_data={"next": loop_url, "results": [{"id": 1, "name": "f1"}]}
+    )
+    page2 = mock_response(
+        json_data={"next": loop_url, "results": [{"id": 2, "name": "f2"}]}
+    )
+    client.session.request = unittest.mock.Mock(side_effect=[page1, page2])
+
+    with pytest.raises(flagguard.exceptions.APIError, match="loop"):
+        client.get_features(1)
+
+
+def test_pagination_failure_propagates_error(client):
+    page1 = mock_response(
+        json_data={
+            "next": "/api/v1/projects/1/features/?page=2",
+            "results": [{"id": 1, "name": "f1"}],
+        }
+    )
+    client.session.request = unittest.mock.Mock(
+        side_effect=[page1, requests.Timeout("timed out")]
+    )
+
+    with pytest.raises(flagguard.exceptions.FlagGuardConnectionError):
+        client.get_features(1)

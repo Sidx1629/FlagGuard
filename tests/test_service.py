@@ -175,3 +175,53 @@ def test_set_flag_state_rejects_non_boolean(
 ):
     with pytest.raises(ValueError):
         service.set_flag_state("Development", "dark_mode", "true")
+
+
+def test_set_flag_state_aborts_on_expected_current_state_mismatch(
+    service, client, environment, feature, feature_state
+):
+    enabled_state = {**feature_state, "enabled": True}
+    setup_service(service, client, environment, feature, enabled_state)
+
+    with pytest.raises(APIError, match="changed remotely"):
+        service.set_flag_state(
+            "Development",
+            "dark_mode",
+            True,
+            expected_current_state=False,
+        )
+
+    client.update_environment_feature_state.assert_not_called()
+
+
+def test_get_flag_rejects_non_string_name_in_api_response(
+    service, client, environment
+):
+    client.get_environments.return_value = [environment]
+    client.get_features.return_value = [{"id": 2, "name": None}]
+
+    with pytest.raises(ResourceNotFoundError):
+        service.get_flag("Development", "dark_mode")
+
+
+def test_get_flag_rejects_missing_required_fields(
+    service, client, environment, feature
+):
+    client.get_environments.return_value = [environment]
+    client.get_features.return_value = [feature]
+    client.get_environment_feature_states.return_value = [
+        {"id": 3, "feature": 2, "identity": None, "environment": 1, "feature_segment": None}
+    ]
+
+    with pytest.raises(APIError, match="Unexpected feature state"):
+        service.get_flag("Development", "dark_mode")
+
+
+def test_set_flag_state_rejects_malformed_verification_response(
+    service, client, environment, feature, feature_state
+):
+    setup_service(service, client, environment, feature, feature_state)
+    client.get_environment_feature_state.return_value = None
+
+    with pytest.raises(APIError, match="could not be verified"):
+        service.set_flag_state("Development", "dark_mode", True)
