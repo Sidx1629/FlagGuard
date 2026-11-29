@@ -1,0 +1,177 @@
+import pytest
+from unittest.mock import Mock
+
+from flagguard.service import FlagGuardService
+from flagguard.exceptions import APIError, ResourceNotFoundError
+
+
+@pytest.fixture
+def client():
+    return Mock()
+
+
+@pytest.fixture
+def service(client):
+    return FlagGuardService(client=client, project_id=1)
+
+
+@pytest.fixture
+def environment():
+    return {
+        "id": 1,
+        "name": "Development",
+        "api_key": "test-environment-key",
+    }
+
+
+@pytest.fixture
+def feature():
+    return {
+        "id": 2,
+        "name": "dark_mode",
+    }
+
+
+@pytest.fixture
+def feature_state():
+    return {
+        "id": 3,
+        "feature": 2,
+        "enabled": False,
+        "identity": None,
+        "environment": 1,
+        "feature_segment": None,
+    }
+
+
+def setup_service(service, client, environment, feature, feature_state):
+    client.get_environments.return_value = [environment]
+    client.get_features.return_value = [feature]
+    client.get_environment_feature_states.return_value = [feature_state]
+
+
+def test_list_environments(service, client, environment):
+    client.get_environments.return_value = [environment]
+
+    assert service.list_environments() == [environment]
+    client.get_environments.assert_called_once_with(1)
+
+
+def test_list_flags(service, client, feature):
+    client.get_features.return_value = [feature]
+
+    assert service.list_flags() == [feature]
+    client.get_features.assert_called_once_with(1)
+
+
+def test_get_flag(service, client, environment, feature, feature_state):
+    setup_service(service, client, environment, feature, feature_state)
+
+    result = service.get_flag("Development", "dark_mode")
+
+    assert result["enabled"] is False
+    assert result["feature_state_id"] == 3
+    assert result["feature"] == "dark_mode"
+
+
+def test_get_flag_case_insensitive(
+    service, client, environment, feature, feature_state
+):
+    setup_service(service, client, environment, feature, feature_state)
+
+    result = service.get_flag("development", "DARK_MODE")
+
+    assert result["enabled"] is False
+
+
+def test_get_flag_missing_feature(service, client, environment):
+    client.get_environments.return_value = [environment]
+    client.get_features.return_value = []
+
+    with pytest.raises(ResourceNotFoundError):
+        service.get_flag("Development", "dark_mode")
+
+
+def test_get_flag_missing_environment(service, client, feature):
+    client.get_environments.return_value = []
+    client.get_features.return_value = [feature]
+
+    with pytest.raises(ResourceNotFoundError):
+        service.get_flag("Development", "dark_mode")
+
+
+def test_get_flag_missing_state(
+    service, client, environment, feature
+):
+    client.get_environments.return_value = [environment]
+    client.get_features.return_value = [feature]
+    client.get_environment_feature_states.return_value = []
+
+    with pytest.raises(ResourceNotFoundError):
+        service.get_flag("Development", "dark_mode")
+
+
+def test_set_flag_state_enables(
+    service, client, environment, feature, feature_state
+):
+    setup_service(service, client, environment, feature, feature_state)
+
+    updated_state = {**feature_state, "enabled": True}
+    client.get_environment_feature_state.return_value = updated_state
+
+    result = service.set_flag_state("Development", "dark_mode", True)
+
+    client.update_environment_feature_state.assert_called_once_with(
+        environment_api_key="test-environment-key",
+        feature_state_id=3,
+        enabled=True,
+    )
+    assert result["enabled"] is True
+    assert result["changed"] is True
+    assert result["verified"] is True
+
+
+def test_set_flag_state_disables(
+    service, client, environment, feature, feature_state
+):
+    enabled_state = {**feature_state, "enabled": True}
+    setup_service(service, client, environment, feature, enabled_state)
+
+    client.get_environment_feature_state.return_value = feature_state
+
+    result = service.set_flag_state("Development", "dark_mode", False)
+
+    assert result["enabled"] is False
+    assert result["changed"] is True
+    client.update_environment_feature_state.assert_called_once()
+
+
+def test_set_flag_state_already_enabled(
+    service, client, environment, feature, feature_state
+):
+    enabled_state = {**feature_state, "enabled": True}
+    setup_service(service, client, environment, feature, enabled_state)
+
+    result = service.set_flag_state("Development", "dark_mode", True)
+
+    assert result["changed"] is False
+    assert result["verified"] is True
+    client.update_environment_feature_state.assert_not_called()
+
+
+def test_set_flag_state_verification_failure(
+    service, client, environment, feature, feature_state
+):
+    setup_service(service, client, environment, feature, feature_state)
+
+    client.get_environment_feature_state.return_value = feature_state
+
+    with pytest.raises(APIError):
+        service.set_flag_state("Development", "dark_mode", True)
+
+
+def test_set_flag_state_rejects_non_boolean(
+    service, client
+):
+    with pytest.raises(ValueError):
+        service.set_flag_state("Development", "dark_mode", "true")

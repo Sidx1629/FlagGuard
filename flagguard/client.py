@@ -92,6 +92,45 @@ class FlagsmithClient:
         )
         return self._extract_results(response)
 
+    def get_environment_feature_states(
+            self,
+            environment_api_key:str
+    )->list[dict]:
+        response = self._request(
+            method="GET",
+            endpoint=f"/api/v1/environments/{environment_api_key}/featurestates/"
+        )
+        return self._extract_results(response=response)
+
+    def get_environment_feature_state(
+    self,
+    environment_api_key: str,
+    feature_state_id: int,
+) -> dict:
+        return self._request(
+            method="GET",
+            endpoint=(
+                 f"/api/v1/environments/{environment_api_key}"
+                 f"/featurestates/{feature_state_id}/"
+            )
+        )
+
+    def update_environment_feature_state(
+        self,
+        environment_api_key: str,
+        feature_state_id: int,
+        enabled: bool,
+    ) -> dict:
+        return self._request(
+        method="PATCH",
+        endpoint=(
+            f"/api/v1/environments/{environment_api_key}"
+            f"/featurestates/{feature_state_id}/"
+        ),
+        json={"enabled": enabled},
+        )
+        
+
     def health_check(self)->bool:
         try:
             response = self.session.get(

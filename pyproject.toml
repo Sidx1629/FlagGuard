@@ -1,3 +1,28 @@
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flagguard"
+version = "0.1.0"
+description = "A safety-first CLI for managing Flagsmith feature flags"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests",
+    "python-dotenv",
+    "typer",
+    "rich",
+    "pyyaml",
+]
+
+[project.scripts]
+flagguard = "flagguard.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["flagguard*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
