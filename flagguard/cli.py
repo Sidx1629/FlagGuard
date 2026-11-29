@@ -4,7 +4,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from .config import FlagGuardConfig
+from .config import FlagGuardConfig, save_context
 from .service import FlagGuardService
 from .exceptions import APIError, FlagGuardError
 from .safety import (
@@ -19,6 +19,17 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+organisation_app = typer.Typer(
+    help="Manage the active Flagsmith organisation.",
+    no_args_is_help=True,
+)
+project_app = typer.Typer(
+    help="Manage the active Flagsmith project.",
+    no_args_is_help=True,
+)
+app.add_typer(organisation_app, name="organisation")
+app.add_typer(project_app, name="project")
+
 console = Console()
 
 
@@ -27,6 +38,7 @@ def get_service() -> FlagGuardService:
     return FlagGuardService(
         client=config.get_client(),
         project_id=config.project_id,
+        organisation_id=config.organisation_id,
     )
 
 
@@ -39,9 +51,188 @@ def doctor():
 
         if status["connected"]:
             console.print("[green]✓ Flagsmith connection successful[/green]")
+            org = status.get("organisation")
+            if isinstance(org, dict) and "name" in org:
+                console.print(
+                    f"Active organisation: {escape(str(org['name']))} (ID: {org['id']})"
+                )
+            project = status.get("project")
+            if isinstance(project, dict):
+                if "name" in project:
+                    console.print(
+                        f"Active project: {escape(str(project['name']))} (ID: {project['id']})"
+                    )
+                elif "id" in project:
+                    console.print(f"Active project ID: {project['id']}")
         else:
             console.print("[red]✗ Flagsmith is unreachable[/red]")
             raise typer.Exit(1)
+
+    except (ValueError, FlagGuardError) as exc:
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+
+def _prompt_selection(items: list[dict], label: str) -> dict:
+    selection = typer.prompt(
+        f"Select {label} number (or 'q' to cancel)"
+    ).strip()
+
+    if selection.casefold() in {"q", "quit", "cancel"}:
+        console.print("[yellow]Cancelled.[/yellow]")
+        raise typer.Exit()
+
+    try:
+        index = int(selection)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} selection") from exc
+
+    if index < 1 or index > len(items):
+        raise ValueError(f"Invalid {label} selection")
+
+    return items[index - 1]
+
+
+@app.command()
+def organisations():
+    """List organisations accessible to the authenticated API key."""
+    try:
+        orgs = get_service().list_organisations()
+        if not orgs:
+            console.print("[yellow]No organisations found.[/yellow]")
+            return
+
+        console.print("Available organisations:\n")
+        for idx, org in enumerate(orgs, start=1):
+            console.print(
+                f"{idx}. {escape(org['name'])} (ID: {org['id']})"
+            )
+
+    except (ValueError, FlagGuardError) as exc:
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+
+@organisation_app.command("switch")
+def organisation_switch():
+    """Select and save the active organisation."""
+    try:
+        config = FlagGuardConfig.from_env()
+        service = FlagGuardService(
+            client=config.get_client(),
+            project_id=config.project_id,
+            organisation_id=config.organisation_id,
+        )
+        orgs = service.list_organisations()
+        if not orgs:
+            console.print("[red]No organisations available to select.[/red]")
+            raise typer.Exit(1)
+
+        console.print("Available organisations:\n")
+        for idx, org in enumerate(orgs, start=1):
+            console.print(
+                f"{idx}. {escape(org['name'])} (ID: {org['id']})"
+            )
+
+        selected = _prompt_selection(orgs, "organisation")
+        new_org_id = selected["id"]
+
+        next_project_id = config.project_id
+        cleared_project = False
+        if next_project_id is not None:
+            org_projects = service.list_projects(new_org_id)
+            if not any(p["id"] == next_project_id for p in org_projects):
+                next_project_id = None
+                cleared_project = True
+
+        save_context(
+            organisation_id=new_org_id,
+            project_id=next_project_id,
+            config_path=config.config_path,
+        )
+        console.print(
+            f"[green]✓ Active organisation set to '{escape(selected['name'])}' "
+            f"(ID: {new_org_id}).[/green]"
+        )
+
+        if cleared_project:
+            console.print(
+                "[yellow]Previous project does not belong to this organisation "
+                "and was cleared. Run 'flagguard project switch' to select a project.[/yellow]"
+            )
+        elif next_project_id is None:
+            console.print(
+                "[yellow]No active project selected. Run 'flagguard project switch' "
+                "to select a project.[/yellow]"
+            )
+
+    except (ValueError, FlagGuardError) as exc:
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command()
+def projects():
+    """List projects belonging to the active organisation."""
+    try:
+        service = get_service()
+        org_id = service._require_organisation_id()
+        org = service.validate_organisation(org_id)
+        project_list = service.list_projects(org_id)
+
+        if not project_list:
+            console.print(
+                f"[yellow]No projects found in '{escape(org['name'])}'.[/yellow]"
+            )
+            return
+
+        console.print(f"Projects in {escape(org['name'])}:\n")
+        for idx, proj in enumerate(project_list, start=1):
+            console.print(
+                f"{idx}. {escape(proj['name'])} (ID: {proj['id']})"
+            )
+
+    except (ValueError, FlagGuardError) as exc:
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+        raise typer.Exit(1)
+
+
+@project_app.command("switch")
+def project_switch():
+    """Select and save the active project."""
+    try:
+        config = FlagGuardConfig.from_env()
+        service = FlagGuardService(
+            client=config.get_client(),
+            project_id=config.project_id,
+            organisation_id=config.organisation_id,
+        )
+        org_id = service._require_organisation_id()
+        org = service.validate_organisation(org_id)
+        project_list = service.list_projects(org_id)
+
+        if not project_list:
+            console.print(
+                f"[red]No projects available in '{escape(org['name'])}'.[/red]"
+            )
+            raise typer.Exit(1)
+
+        console.print(f"Projects in {escape(org['name'])}:\n")
+        for idx, proj in enumerate(project_list, start=1):
+            console.print(
+                f"{idx}. {escape(proj['name'])} (ID: {proj['id']})"
+            )
+
+        selected = _prompt_selection(project_list, "project")
+        save_context(
+            organisation_id=org_id,
+            project_id=selected["id"],
+            config_path=config.config_path,
+        )
+        console.print(
+            f"[green]✓ Active project set to '{escape(selected['name'])}' "
+            f"(ID: {selected['id']}).[/green]"
+        )
 
     except (ValueError, FlagGuardError) as exc:
         console.print(f"[red]Error: {escape(str(exc))}[/red]")

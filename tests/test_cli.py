@@ -48,8 +48,19 @@ def test_help():
     result = runner.invoke(cli.app, ["--help"])
 
     assert result.exit_code == 0
-    for command in ["doctor", "environments", "flags", "enable",
-                    "disable", "audit", "rollback"]:
+    for command in [
+        "doctor",
+        "organisations",
+        "organisation",
+        "projects",
+        "project",
+        "environments",
+        "flags",
+        "enable",
+        "disable",
+        "audit",
+        "rollback",
+    ]:
         assert command in result.stdout
 
 
@@ -638,3 +649,209 @@ def test_cli_escapes_rich_markup_in_untrusted_names(monkeypatch):
 
     assert result.exit_code == 0
     assert "[bold red]evil_flag[/bold red]" in result.stdout
+
+
+# ---------------- ORGANISATION & PROJECT CONTEXT TESTS ----------------
+
+
+def _setup_context_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLAGSMITH_API_URL", "http://localhost:8000")
+    monkeypatch.setenv("FLAGSMITH_API_KEY", "test-api-key")
+    monkeypatch.delenv("FLAGSMITH_PROJECT_ID", raising=False)
+    monkeypatch.setattr("flagguard.config.load_dotenv", lambda: None)
+    config_file = tmp_path / "config.toml"
+    monkeypatch.setattr(
+        "flagguard.config.get_default_config_path", lambda: config_file
+    )
+    return config_file
+
+
+def test_organisations_lists_multiple(monkeypatch):
+    service = mock_service(monkeypatch)
+    service.list_organisations.return_value = [
+        {"id": 1, "name": "Sid"},
+        {"id": 2, "name": "Another Organisation"},
+    ]
+
+    result = runner.invoke(cli.app, ["organisations"])
+
+    assert result.exit_code == 0
+    assert "1. Sid (ID: 1)" in result.stdout
+    assert "2. Another Organisation (ID: 2)" in result.stdout
+
+
+def test_organisations_empty(monkeypatch):
+    service = mock_service(monkeypatch)
+    service.list_organisations.return_value = []
+
+    result = runner.invoke(cli.app, ["organisations"])
+
+    assert result.exit_code == 0
+    assert "no organisations found" in result.stdout.lower()
+
+
+def test_organisations_api_error(monkeypatch):
+    service = mock_service(monkeypatch)
+    service.list_organisations.side_effect = FlagGuardConnectionError("offline")
+
+    result = runner.invoke(cli.app, ["organisations"])
+
+    assert result.exit_code == 1
+    assert "error" in result.stdout.lower()
+
+
+def test_organisation_switch_selects_and_persists(monkeypatch, tmp_path):
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}, {"id": 2, "name": "Other"}],
+    )
+
+    result = runner.invoke(cli.app, ["organisation", "switch"], input="2\n")
+
+    assert result.exit_code == 0
+    assert "Active organisation set to 'Other' (ID: 2)" in result.stdout
+    assert "organisation_id = 2" in config_file.read_text(encoding="utf-8")
+
+
+def test_organisation_switch_clears_incompatible_project(monkeypatch, tmp_path):
+    from flagguard.config import load_context, save_context
+
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+    save_context(organisation_id=1, project_id=10, config_path=config_file)
+
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}, {"id": 2, "name": "Other"}],
+    )
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_projects",
+        lambda self, org_id: [{"id": 20, "name": "payments"}],
+    )
+
+    result = runner.invoke(cli.app, ["organisation", "switch"], input="2\n")
+
+    assert result.exit_code == 0
+    assert "does not belong to this organisation" in result.stdout.lower()
+    assert load_context(config_file) == {"organisation_id": 2, "project_id": None}
+
+
+def test_organisation_switch_invalid_and_cancelled(monkeypatch, tmp_path):
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}],
+    )
+
+    bad = runner.invoke(cli.app, ["organisation", "switch"], input="99\n")
+    assert bad.exit_code == 1
+    assert "invalid organisation selection" in bad.stdout.lower()
+    assert not config_file.exists()
+
+    cancelled = runner.invoke(cli.app, ["organisation", "switch"], input="q\n")
+    assert cancelled.exit_code == 0
+    assert "cancelled" in cancelled.stdout.lower()
+    assert not config_file.exists()
+
+
+def test_projects_and_project_switch_flow(monkeypatch, tmp_path):
+    from flagguard.config import load_context, save_context
+
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+
+    # Without organisation configured, projects and project switch fail cleanly
+    no_org = runner.invoke(cli.app, ["projects"])
+    assert no_org.exit_code == 1
+    assert "organisation switch" in no_org.stdout.lower()
+
+    save_context(organisation_id=1, config_path=config_file)
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}],
+    )
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_projects",
+        lambda self, org_id: [
+            {"id": 1, "name": "ecommerce"},
+            {"id": 2, "name": "payments"},
+        ],
+    )
+
+    listed = runner.invoke(cli.app, ["projects"])
+    assert listed.exit_code == 0
+    assert "Projects in Sid:" in listed.stdout
+    assert "2. payments (ID: 2)" in listed.stdout
+
+    switched = runner.invoke(cli.app, ["project", "switch"], input="2\n")
+    assert switched.exit_code == 0
+    assert "active project set to 'payments' (id: 2)" in switched.stdout.lower()
+    assert load_context(config_file) == {"organisation_id": 1, "project_id": 2}
+
+
+def test_projects_empty_and_invalid_selection(monkeypatch, tmp_path):
+    from flagguard.config import save_context
+
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+    save_context(organisation_id=1, config_path=config_file)
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}],
+    )
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_projects",
+        lambda self, org_id: [],
+    )
+
+    empty = runner.invoke(cli.app, ["projects"])
+    assert empty.exit_code == 0
+    assert "no projects found" in empty.stdout.lower()
+
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_projects",
+        lambda self, org_id: [{"id": 1, "name": "ecommerce"}],
+    )
+    bad = runner.invoke(cli.app, ["project", "switch"], input="5\n")
+    assert bad.exit_code == 1
+    assert "invalid project selection" in bad.stdout.lower()
+
+
+def test_commands_fail_safely_when_no_project_configured(monkeypatch, tmp_path):
+    _setup_context_env(monkeypatch, tmp_path)
+
+    for cmd in [["environments"], ["flags"], ["get", "Development", "dark_mode"]]:
+        result = runner.invoke(cli.app, cmd)
+        assert result.exit_code == 1
+        assert "project switch" in result.stdout.lower()
+
+
+def test_changing_project_changes_subsequent_commands(monkeypatch, tmp_path):
+    config_file = _setup_context_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_organisations",
+        lambda self: [{"id": 1, "name": "Sid"}],
+    )
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_projects",
+        lambda self, org_id: [
+            {"id": 1, "name": "ecommerce"},
+            {"id": 2, "name": "payments"},
+        ],
+    )
+    monkeypatch.setattr(
+        "flagguard.client.FlagsmithClient.get_features",
+        lambda self, project_id: (
+            [{"id": 10, "name": "cart_v2"}]
+            if project_id == 1
+            else [{"id": 20, "name": "instant_payouts"}]
+        ),
+    )
+
+    assert runner.invoke(cli.app, ["organisation", "switch"], input="1\n").exit_code == 0
+    assert runner.invoke(cli.app, ["project", "switch"], input="1\n").exit_code == 0
+    res1 = runner.invoke(cli.app, ["flags"])
+    assert "cart_v2" in res1.stdout
+
+    assert runner.invoke(cli.app, ["project", "switch"], input="2\n").exit_code == 0
+    res2 = runner.invoke(cli.app, ["flags"])
+    assert "instant_payouts" in res2.stdout
+    assert "cart_v2" not in res2.stdout

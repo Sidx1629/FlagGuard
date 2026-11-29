@@ -225,3 +225,63 @@ def test_set_flag_state_rejects_malformed_verification_response(
 
     with pytest.raises(APIError, match="could not be verified"):
         service.set_flag_state("Development", "dark_mode", True)
+
+
+def test_list_organisations(service, client):
+    client.get_organisations.return_value = [{"id": 1, "name": "Sid"}]
+
+    assert service.list_organisations() == [{"id": 1, "name": "Sid"}]
+
+
+def test_list_organisations_rejects_malformed(service, client):
+    client.get_organisations.return_value = [{"id": "bad", "name": "Sid"}]
+
+    with pytest.raises(APIError, match="Unexpected organisation"):
+        service.list_organisations()
+
+
+def test_list_projects_requires_organisation_id(client):
+    svc = FlagGuardService(client=client, project_id=None, organisation_id=None)
+
+    with pytest.raises(ValueError, match="No active organisation configured"):
+        svc.list_projects()
+
+
+def test_validate_project_rejects_project_from_another_organisation(client):
+    svc = FlagGuardService(client=client, project_id=99, organisation_id=1)
+    client.get_projects.return_value = [{"id": 1, "name": "ecommerce"}]
+
+    with pytest.raises(ResourceNotFoundError, match="not found in organisation"):
+        svc.validate_project(99)
+
+
+def test_list_environments_and_flags_require_project_id(client):
+    svc = FlagGuardService(client=client, project_id=None, organisation_id=1)
+
+    with pytest.raises(ValueError, match="No active project configured"):
+        svc.list_environments()
+
+    with pytest.raises(ValueError, match="No active project configured"):
+        svc.list_flags()
+
+
+def test_get_status_validates_active_organisation_and_project(client):
+    svc = FlagGuardService(client=client, project_id=2, organisation_id=1)
+    client.health_check.return_value = True
+    client.get_organisations.return_value = [{"id": 1, "name": "Sid"}]
+    client.get_projects.return_value = [{"id": 2, "name": "payments"}]
+
+    status = svc.get_status()
+
+    assert status["connected"] is True
+    assert status["organisation"] == {"id": 1, "name": "Sid"}
+    assert status["project"] == {"id": 2, "name": "payments"}
+
+
+def test_get_status_raises_on_deleted_organisation(client):
+    svc = FlagGuardService(client=client, project_id=2, organisation_id=999)
+    client.health_check.return_value = True
+    client.get_organisations.return_value = [{"id": 1, "name": "Sid"}]
+
+    with pytest.raises(ResourceNotFoundError, match="Active organisation"):
+        svc.get_status()
